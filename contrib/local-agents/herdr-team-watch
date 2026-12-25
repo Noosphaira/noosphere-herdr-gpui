@@ -119,6 +119,9 @@ class Run:
                     current["delivery"]["status"] = "confirmed"
                     current["delivery"].pop("text")
             return
+        with herdr_team.state(self.team_dir) as current:
+            if current.get("delivery") == delivery:
+                current["delivery"]["attention"] = True
         message = (f"Check {role} ({pane}) before sending anything. The saved prompt is in "
                    f"{self.team_dir}/state.json under delivery.text.")
         print(message, file=sys.stderr, flush=True)

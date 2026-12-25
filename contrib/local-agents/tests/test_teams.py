@@ -76,6 +76,40 @@ class TeamsTest(unittest.TestCase):
         self.assertEqual(answer["state"]["teams"][0]["roles"], ["builder", "reviewer"])
         self.assertIn("note: keep", (self.teams / "app.yaml").read_text())
 
+    def test_staged_team_round_trips_without_rewriting_or_accepting_graph_edits(self):
+        path = self.teams / "app.yaml"
+        text = """# Keep this comment too.
+roles: [coder, reviewer]
+stages:
+  build: {role: coder, next: review}
+  review: {role: reviewer, next: finish, findings: build}
+limits: {fail: 2, findings: 3}
+"""
+        path.write_text(text)
+        team = self.state()["teams"][0]
+        self.assertEqual(team["review_rounds"], 3)
+        change = {"op": "save_team", "team": team, "previous": "app"}
+        self.assertTrue(self.run_tool("apply", change=change)["ok"])
+        self.assertEqual(path.read_text(), text)
+        for edit in ({"review_rounds": 1}, {"roles": ["coder"]}, {"extra": {}}):
+            self.assertFalse(self.run_tool("apply", change={**change, "team": {**team, **edit}})["ok"])
+        coder = next(a for a in self.state()["agents"] if a["name"] == "coder")
+        rename = {"op": "save_agent", "previous": "coder", "agent": {**coder, "name": "builder"}}
+        self.assertFalse(self.run_tool("apply", change=rename)["ok"])
+        self.assertEqual(path.read_text(), text)
+        self.assertTrue((self.agents / "coder.md").exists())
+        self.assertFalse((self.agents / "builder.md").exists())
+
+    def test_launch_parser_rejects_reserved_stage_before_writing(self):
+        (self.agents / "finish.md").write_text(AGENT)
+        team = self.state()["teams"][0]
+        before = (self.teams / "app.yaml").read_text()
+        team["roles"] = ["coder", "finish"]
+        answer = self.run_tool("apply", change={"op": "save_team", "previous": "app", "team": team})
+        self.assertFalse(answer["ok"])
+        self.assertIn("reserved", str(answer["errors"]))
+        self.assertEqual((self.teams / "app.yaml").read_text(), before)
+
     def test_invalid_changes_write_nothing(self):
         before = (self.teams / "app.yaml").read_text()
         bad = [

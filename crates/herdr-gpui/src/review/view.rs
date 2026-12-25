@@ -410,11 +410,28 @@ impl HerdrWindow {
         let Some((text, pane, here)) = self.review_prompt(id) else {
             return;
         };
-        if let Some(review) = self.reviews.get_mut(&id) {
-            review.notes.clear();
-            review.refresh_marks();
-        }
-        self.deliver_notes(pane, here, text, cx);
+        let Some(review) = self.reviews.get_mut(&id) else {
+            return;
+        };
+        let notes = std::mem::take(&mut review.notes);
+        review.refresh_marks();
+        self.deliver_notes(
+            pane,
+            here,
+            text,
+            move |this, _| {
+                let Some(review) = this.reviews.get_mut(&id) else {
+                    return false;
+                };
+                if notes.len() + review.notes.len() > MAX_NOTES {
+                    return false;
+                }
+                review.notes.splice(..0, notes);
+                review.refresh_marks();
+                true
+            },
+            cx,
+        );
         cx.notify();
     }
 

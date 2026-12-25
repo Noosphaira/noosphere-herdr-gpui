@@ -20,9 +20,16 @@ const HOLD: Duration = Duration::from_secs(120);
 /// Lets the agent's input take the paste before Enter submits it.
 const SUBMIT_DELAY: Duration = Duration::from_millis(150);
 
+/// Page annotations and code reviews each restore their own draft format.
+type RestoreDraft = Box<dyn FnOnce(&mut HerdrWindow, &mut Context<HerdrWindow>) -> bool>;
+
 /// Notes on the way to an agent's pane, waiting for it to be idle.
 struct Delivery {
+    endpoint: String,
+    generation: u64,
     pane_id: String,
+    agent: Option<String>,
+    restore: RestoreDraft,
     boot_id: String,
     text: String,
     until: Instant,
@@ -73,6 +80,7 @@ impl HerdrWindow {
         pane_id: Option<String>,
         here: bool,
         text: String,
+        restore: impl FnOnce(&mut Self, &mut Context<Self>) -> bool + 'static,
         cx: &mut Context<Self>,
     ) {
         let Some(pane_id) = pane_id else {
@@ -83,12 +91,23 @@ impl HerdrWindow {
             );
             return;
         };
+        if !here {
+            let warning = if restore(self, cx) {
+                "Host changed. Notes restored to the original tab."
+            } else {
+                cx.default_global::<Feedback>()
+                    .keep(crate::browser::Batch { pane_id, text });
+                "Host changed. Notes kept for `browser feedback`."
+            };
+            self.show_flash(Flash::warning(warning), cx);
+            return;
+        }
         let waiting = cx
             .try_global::<Feedback>()
             .is_some_and(|feedback| feedback.is_waiting(&pane_id));
         let snapshot = self.live.snapshot.clone();
         let shown = snapshot.as_deref().filter(|snapshot| {
-            here && snapshot
+            snapshot
                 .panes
                 .iter()
                 .any(|candidate| candidate.pane_id == pane_id)
@@ -104,7 +123,12 @@ impl HerdrWindow {
                 found.agent_status,
                 AgentStatus::Working | AgentStatus::Blocked
             );
+            let endpoint = &self.endpoints[self.selected_endpoint];
             self.deliveries.0.push(Delivery {
+                endpoint: endpoint.id.clone(),
+                generation: endpoint.generation,
+                agent: found.agent.clone(),
+                restore: Box::new(restore),
                 pane_id,
                 boot_id: snapshot.boot_id.clone(),
                 text,
@@ -113,7 +137,7 @@ impl HerdrWindow {
             if busy {
                 Flash::success("Notes will go to the agent once it is idle")
             } else {
-                Flash::success("Notes sent to the agent")
+                Flash::success("Notes queued for the agent")
             }
         } else if shown.is_some() {
             // A shell, not an agent: Enter there would run the notes.
@@ -136,6 +160,10 @@ impl HerdrWindow {
         let now = Instant::now();
         let deliveries = std::mem::take(&mut self.deliveries.0);
         for delivery in deliveries {
+            if !self.same_recipient(&delivery) {
+                self.restore_notes(delivery, cx);
+                continue;
+            }
             let waiting = cx
                 .try_global::<Feedback>()
                 .is_some_and(|feedback| feedback.is_waiting(&delivery.pane_id));
@@ -209,23 +237,71 @@ impl HerdrWindow {
             return;
         }
         let timer = cx.background_executor().clone();
-        let boot_id = delivery.boot_id;
         cx.spawn(async move |this, cx| {
             timer.timer(SUBMIT_DELAY).await;
-            this.update(cx, |this, _| {
-                let handle = this.endpoints[this.selected_endpoint]
-                    .connection
-                    .handle
-                    .as_ref();
-                if let Some(handle) = handle
-                    && let Err(error) =
-                        ConnectionBridge::send_input(handle, &boot_id, &target, enter())
-                {
-                    tracing::warn!(%error, "Could not submit notes in the agent's pane");
-                }
-            })
-            .ok();
+            this.update(cx, |this, cx| this.submit_notes(delivery, cx))
+                .ok();
         })
         .detach();
     }
+
+    fn same_recipient(&self, delivery: &Delivery) -> bool {
+        let endpoint = &self.endpoints[self.selected_endpoint];
+        endpoint.id == delivery.endpoint
+            && endpoint.generation == delivery.generation
+            && self.live.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.boot_id == delivery.boot_id
+                    && agent(snapshot, &delivery.pane_id)
+                        .is_none_or(|found| found.agent == delivery.agent)
+            })
+    }
+
+    fn can_submit_notes(&self, delivery: &Delivery) -> bool {
+        self.same_recipient(delivery)
+            && self.live.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane_id == delivery.pane_id)
+                    && agent(snapshot, &delivery.pane_id).is_some_and(|found| {
+                        matches!(
+                            found.agent_status,
+                            AgentStatus::Idle | AgentStatus::Done | AgentStatus::Working
+                        )
+                    })
+            })
+    }
+
+    fn submit_notes(&mut self, delivery: Delivery, cx: &mut Context<Self>) {
+        // The user may have switched hosts or the pane returned to a shell since the paste.
+        if self.can_submit_notes(&delivery)
+            && let Some(handle) = self.endpoints[self.selected_endpoint]
+                .connection
+                .handle
+                .as_ref()
+        {
+            let target = InputTarget::Pane(delivery.pane_id.clone());
+            match ConnectionBridge::send_input(handle, &delivery.boot_id, &target, enter()) {
+                Ok(()) => return,
+                Err(error) => tracing::warn!(%error, "Could not submit notes in the agent's pane"),
+            }
+        }
+        self.restore_notes(delivery, cx);
+    }
+
+    fn restore_notes(&mut self, delivery: Delivery, cx: &mut Context<Self>) {
+        let warning = if (delivery.restore)(self, cx) {
+            "Notes restored. Check the original pane before resending."
+        } else {
+            cx.default_global::<Feedback>().keep(crate::browser::Batch {
+                pane_id: delivery.pane_id,
+                text: delivery.text,
+            });
+            "Submission interrupted. Notes kept for `browser feedback`."
+        };
+        self.show_flash(Flash::warning(warning), cx);
+    }
 }
+
+#[cfg(test)]
+mod tests;

@@ -9,6 +9,13 @@ herdr-launch --team app-team --repo ~/code/myapp --branch feature-login \
              --task "Add a login screen" [--base main] [--session NAME] [--json]
 ```
 
+If a role times out during readiness, inspect its pane and run the reported
+`herdr-launch --resume <team-dir>` on the same host. This rechecks the
+original session and panes without creating a branch, worktree or agent.
+The launcher waits for the watcher's first prompt acknowledgment. If that
+fails, inspect the pane and follow [Recover a watcher](#recover-a-watcher)
+instead of launching another team.
+
 Install the GUI with `./install-gui.sh`: it builds this checkout and installs
 `herdr-gpui` into `~/.local/bin` with a desktop entry and icon, so app
 launchers list it as **Herdr**. Rerun it after pulling changes.
@@ -79,7 +86,10 @@ echo '<change>' | herdr-teams apply # save_team, delete_team, save_agent,
 ```
 
 Unknown keys in team and agent files are kept; YAML comments are not.
-Renaming an agent updates every team that uses it; deleting one that a team
+The editor uses the launch parser before saving. Teams with explicit `stages`
+or `limits` are read-only here. Edit those YAML files directly. The editor
+rejects agent renames affecting these teams. For simple teams, renaming an
+agent updates every team that uses it. Deleting one that a team
 uses is refused.
 
 ## Picking repositories from GitHub

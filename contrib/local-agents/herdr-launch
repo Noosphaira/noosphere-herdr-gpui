@@ -3,6 +3,7 @@
 
 Usage:
   herdr-launch --list-teams
+  herdr-launch --resume <team-dir> [--json]
   herdr-launch --team <team> --repo <path> --branch <name> --task <text>
                [--base <ref>] [--session <name>] [--json]
 
@@ -73,8 +74,8 @@ class Launcher:
         self.step_name = name
         print(f"step {number}/{STEPS}: {text}", file=sys.stderr, flush=True)
 
-    def run(self, command, check=True):
-        result = subprocess.run(command, capture_output=True, text=True)
+    def run(self, command, check=True, timeout=None):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         if check and result.returncode != 0:
             raise StepError(
                 self.step_name,
@@ -205,37 +206,100 @@ class Launcher:
             ]
             self.herdr("pane", "run", pane, shlex.join(command))
 
+        # Only a fully started set of agents may resume at the readiness check.
+        with herdr_team.state(self.team_dir) as state:
+            state["ready_check"] = {"agent": self.agent}
+
+    def resume(self):
+        self.progress(1, "resume", "checking the saved team and panes")
+        self.team_dir = Path(self.args.resume).resolve()
+        if self.team_dir.parent != herdr_team.runtime_root().resolve():
+            raise StepError("resume", "expected a team directory under the launcher runtime folder")
+        try:
+            team = herdr_team.load(self.team_dir)
+            state = herdr_team.read_state(self.team_dir)
+        except (OSError, ValueError) as error:
+            raise StepError("resume", f"could not read the saved team: {error}") from error
+        if not state.get("ready_check") or state["stage"] is not None or state.get("stopped") or state["done"]:
+            raise StepError("resume", "only a team still waiting for its agents can resume here")
+        if self.args.session is not None and self.args.session != team["session"]:
+            raise StepError("resume", "the session differs from the original launch")
+        self.args.session = team["session"]
+        self.args.branch = team["branch"]
+        self.workspace_id = team["workspace_id"]
+        self.worktree = team["worktree"]
+        self.panes = team["members"]
+        self.flow = team["flow"]
+        self.agent = state["ready_check"]["agent"]
+        listing = self.herdr("pane", "list", "--workspace", self.workspace_id)
+        entries = listing.get("panes") if isinstance(listing, dict) else None
+        panes = {p.get("pane_id") for p in entries if isinstance(p, dict)} if isinstance(entries, list) else set()
+        if not set(self.panes.values()) <= panes:
+            raise StepError("resume", f"original panes not found in {self.workspace_id}: inspect {self.worktree}")
+
     def wait_ready(self):
-        self.progress(5, "ready", "waiting for herdr to see each agent ready")
         for role, pane in self.panes.items():
+            self.progress(5, "ready", f"waiting for {role} ({pane}) in {self.worktree}")
             deadline = time.monotonic() + AGENT_READY_TIMEOUT_MS / 1000
             while True:
                 # agent wait fails at once while the pane has no agent yet.
                 remaining = int((deadline - time.monotonic()) * 1000)
                 if remaining <= 0:
-                    raise StepError("ready", f"{role} ({pane}) did not become ready", self.pane_tail(pane))
+                    break
                 command = ["herdr"] + (["--session", self.args.session] if self.args.session else [])
                 command += ["agent", "wait", pane, "--until", "idle", "--timeout", str(remaining)]
-                if self.run(command, check=False).returncode == 0:
+                try:
+                    if self.run(command, check=False, timeout=remaining / 1000 + 1).returncode == 0:
+                        break
+                except subprocess.TimeoutExpired:
+                    remaining = 0
                     break
                 time.sleep(0.5)
+            if remaining <= 0:
+                hint = shlex.join(["herdr-launch", "--resume", str(self.team_dir)])
+                output = f"Worktree: {self.worktree}\nResume on this host: {hint}\n{self.pane_tail(pane)}"
+                raise StepError("ready", f"{role} ({pane}) did not become ready", output)
 
     def deliver_task(self):
         self.progress(6, "prompt", "starting the orchestrator, which gives the task to the first stage")
         watch = [str(WATCHER), str(self.team_dir)] + (["--session", self.args.session] if self.args.session else [])
         with open(self.team_dir / "watch.log", "a") as log:
-            subprocess.Popen(watch, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            try:
+                process = subprocess.Popen(watch, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                           start_new_session=True)
+            except OSError as error:
+                hint = shlex.join(["herdr-launch", "--resume", str(self.team_dir)])
+                raise StepError("prompt", f"could not start the watcher: {error}", hint) from error
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            state = herdr_team.read_state(self.team_dir)
+            delivery = state.get("delivery", {})
+            if state["done"] or delivery.get("status") == "confirmed":
+                return
+            if delivery.get("attention") or state.get("stopped") or process.poll() is not None:
+                break
+            time.sleep(0.1)
+        raise StepError("prompt", "first delivery not confirmed",
+                        f"Inspect the original pane and {self.team_dir}/watch.log before retrying. "
+                        f"Worktree: {self.worktree}")
 
     def pane_tail(self, pane):
         command = ["herdr"] + (["--session", self.args.session] if self.args.session else [])
-        result = self.run(command + ["pane", "read", pane, "--source", "recent-unwrapped", "--lines", "30"], check=False)
-        return result.stdout.strip()
+        try:
+            result = self.run(command + ["pane", "read", pane, "--source", "recent-unwrapped", "--lines", "30"],
+                              check=False, timeout=4)
+            return result.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
 
     def launch(self):
-        self.validate()
-        self.create_worktree()
-        self.create_panes()
-        self.start_agents()
+        if self.args.resume:
+            self.resume()
+        else:
+            self.validate()
+            self.create_worktree()
+            self.create_panes()
+            self.start_agents()
         self.wait_ready()
         self.deliver_task()
         return {
@@ -254,6 +318,7 @@ class Launcher:
 def main():
     parser = argparse.ArgumentParser(prog="herdr-launch", description=__doc__.split("\n")[1])
     parser.add_argument("--list-teams", action="store_true", help="print the team names as JSON and exit")
+    parser.add_argument("--resume", help="retry readiness on an existing team directory")
     parser.add_argument("--team")
     parser.add_argument("--repo")
     parser.add_argument("--branch")
@@ -267,7 +332,9 @@ def main():
         print(json.dumps({"teams": teams}))
         return
     missing = [f"--{n}" for n in ("team", "repo", "branch", "task") if getattr(args, n) is None]
-    if missing:
+    if args.resume and any((args.team, args.repo, args.branch, args.task, args.base)):
+        parser.error("--resume uses the original team, repository, branch and task")
+    if not args.resume and missing:
         parser.error(f"missing {', '.join(missing)}")
 
     launcher = Launcher(args)
