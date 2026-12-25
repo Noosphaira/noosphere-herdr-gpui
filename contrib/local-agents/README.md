@@ -143,6 +143,24 @@ works again after the user answered), and tints and frames in the accent
 color the tab's working agent, or the one that last changed state, when the
 tab shows several agents.
 
+### Recover a watcher
+
+The watcher saves each stage, prompt and recipient together in the private
+team directory. After an interruption on the same host, run
+`~/.local/share/herdr-launch/herdr-team-watch <team-dir>` in a terminal.
+It reuses the saved session and refuses to start a second watcher for that team.
+
+| `delivery.status` in `state.json` | Action |
+|---|---|
+| `unsent` | The watcher sends the saved prompt once on restart. |
+| `uncertain` | Inspect the named pane first. If it never received the text, give the agent `delivery.text` manually. The watcher waits for the role's report and never resends automatically. |
+| `confirmed` | The command acknowledged the prompt. The watcher waits for the role's report. |
+
+`team status` shows pending delivery without exposing prompt text. A daemon
+outage triggers a warning and another check. Confirmed pane closure or the
+24-hour watcher limit ends the run with a reason. The team directory is
+runtime state and does not survive a reboot.
+
 ## Runs and traces
 
 Every launch is a run with its own id (`20261021T201500Z-a1b2c3`: UTC start

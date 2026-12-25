@@ -95,7 +95,7 @@ WAITING_SOURCE = "herdr-team"
 WAITING_TOKEN = "team_waiting"
 
 
-def create(workspace_id, branch, task, flow, members, worktree, setup_files=(), team_name=None):
+def create(workspace_id, branch, task, flow, members, worktree, setup_files=(), team_name=None, session=None):
     """Write a new team directory and the run's lasting record; return the
     directory. `flow` is herdr_flow.parse's {start, stages, limits};
     `setup_files` are the files that shaped the team (team file, role files,
@@ -110,6 +110,7 @@ def create(workspace_id, branch, task, flow, members, worktree, setup_files=(), 
         "task": task,
         "flow": flow,
         "members": members,
+        "session": session,
         "worktree": worktree,
     }
     (directory / "team.json").write_text(json.dumps(team, indent=2))

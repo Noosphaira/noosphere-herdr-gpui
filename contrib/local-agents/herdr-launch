@@ -190,7 +190,7 @@ class Launcher:
         self.progress(4, "start", "starting sandboxed agents")
         self.team_dir = herdr_team.create(
             self.workspace_id, self.args.branch, self.args.task.strip(), self.flow, self.panes, self.worktree,
-            setup_files=self.setup_files, team_name=self.args.team,
+            setup_files=self.setup_files, team_name=self.args.team, session=self.args.session,
         )
         for role, pane in self.panes.items():
             agent_command, prompt = self.commands[role]
