@@ -90,6 +90,10 @@ impl Drafts {
         self.team_extra = team.map(|t| t.extra.clone()).unwrap_or_default();
     }
 
+    pub(super) fn team_is_read_only(&self) -> bool {
+        self.team_extra.contains_key("stages") || self.team_extra.contains_key("limits")
+    }
+
     pub(in crate::settings_window) fn team(&self, name: &str) -> Result<Team, FieldError> {
         let name = name.trim();
         if !valid_name(name) {

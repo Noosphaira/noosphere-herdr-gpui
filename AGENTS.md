@@ -122,7 +122,7 @@ just ci
 - `scripts/`: Linux dependencies, lint containers, icon generation and `build-icon.py`, which picks the bundle icon from a binary's build identity.
 - `docs/`: user and platform documentation.
 - `.githooks/`: the git hooks set by `core.hooksPath`.
-- `.claude/skills/`: agent skills (`git-workflow`, `pr-review-loop`, `gpui-mockup`).
+- `.agents/skills/`: the `git-workflow` and `pr-review-loop` skills, from `Noosphaira/.github`. `.claude/skills/`: links to those two, and the `gpui-mockup` skill.
 
 ### Conventions
 

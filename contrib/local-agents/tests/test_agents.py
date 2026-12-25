@@ -214,3 +214,77 @@ class LaunchAgentTest(unittest.TestCase):
     def test_unknown_agent_fails(self):
         with self.assertRaises(self.launch.StepError):
             self.agent("", "agent: claude\n")
+
+
+class ResumeTest(unittest.TestCase):
+    def setUp(self):
+        self.launch = load_launcher()
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": temp.name, "XDG_DATA_HOME": temp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.panes = {"coder": "w1:p1", "reviewer": "w1:p2"}
+        self.directory = self.launch.herdr_team.create(
+            "w1", "feature", "Build it", self.launch.herdr_flow.parse({}, list(self.panes)),
+            self.panes, "/worktree", session="original",
+        )
+        with self.launch.herdr_team.state(self.directory) as state:
+            state["ready_check"] = {"agent": "pi"}
+        self.args = mock.Mock(resume=str(self.directory), session=None)
+
+    def test_slow_second_role_can_resume_without_creating_a_worktree(self):
+        runtime = self.launch.Launcher(self.args)
+        runtime.create_worktree = mock.Mock(side_effect=AssertionError)
+        runtime.start_agents = mock.Mock(side_effect=AssertionError)
+        runtime.deliver_task = mock.Mock()
+        runtime.herdr = mock.Mock(return_value={"panes": [{"pane_id": p} for p in self.panes.values()]})
+        runtime.progress = mock.Mock()
+        runtime.pane_tail = mock.Mock(return_value="not ready")
+        runtime.run = mock.Mock(side_effect=[mock.Mock(returncode=0), subprocess.TimeoutExpired("herdr", 45)])
+        with self.assertRaises(self.launch.StepError) as failed:
+            runtime.launch()
+        self.assertIn("reviewer", str(failed.exception))
+        self.assertIn("--resume", failed.exception.output)
+        self.assertIn(str(self.directory), failed.exception.output)
+        self.assertTrue(any("reviewer" in call.args[2] for call in runtime.progress.call_args_list))
+        runtime.deliver_task.assert_not_called()
+        runtime.run = mock.Mock(return_value=mock.Mock(returncode=0))
+        result = runtime.launch()
+        self.assertEqual((result["panes"], result["worktree"]), (self.panes, "/worktree"))
+        self.assertEqual(result["run_id"], self.launch.herdr_team.load(self.directory)["run_id"])
+        self.assertIn("original", runtime.run.call_args.args[0])
+        runtime.deliver_task.assert_called_once()
+
+    def test_resume_rejects_lost_panes_other_sessions_and_started_stages(self):
+        runtime = self.launch.Launcher(self.args)
+        runtime.herdr = mock.Mock(return_value={"panes": []})
+        runtime.wait_ready = mock.Mock(side_effect=AssertionError)
+        with self.assertRaises(self.launch.StepError):
+            runtime.launch()
+        runtime.herdr.return_value = {"panes": [{"pane_id": p} for p in self.panes.values()]}
+        self.args.session = "different"
+        with self.assertRaises(self.launch.StepError):
+            runtime.launch()
+        self.args.session = None
+        with self.launch.herdr_team.state(self.directory) as state:
+            state["stage"] = "coder"
+        with self.assertRaises(self.launch.StepError):
+            runtime.launch()
+
+    def test_spawning_the_watcher_alone_is_not_success(self):
+        launcher = self.launch.Launcher(self.args)
+        launcher.team_dir = self.directory
+        launcher.worktree = "/worktree"
+        with mock.patch.object(self.launch.subprocess, "Popen") as start:
+            start.return_value.poll.return_value = 1
+            with self.assertRaises(self.launch.StepError):
+                launcher.deliver_task()
+            start.return_value.poll.return_value = None
+            with self.launch.herdr_team.state(self.directory) as state:
+                state["delivery"] = {"status": "uncertain", "attention": True}
+            with self.assertRaises(self.launch.StepError):
+                launcher.deliver_task()
+            with self.launch.herdr_team.state(self.directory) as state:
+                state["delivery"] = {"status": "confirmed"}
+            launcher.deliver_task()

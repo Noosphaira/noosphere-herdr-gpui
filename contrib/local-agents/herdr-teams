@@ -33,6 +33,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import herdr_flow  # noqa: E402
 import herdr_grants  # noqa: E402
 
 TEAMS_DIR = herdr_grants.CONFIG_DIR / "teams"
@@ -91,17 +92,30 @@ def load_agent(path):
     }
 
 
+def graph(data):
+    """The simple editor cannot represent stage transitions or explicit limits."""
+    return "stages" in data or "limits" in data
+
+
 def load_team(path):
     data = read_yaml(path, {})
     if not isinstance(data, dict):
         raise Invalid(f"{path} is not a mapping")
     roles = data.get("roles") or []
     flow = data.get("flow") or roles
+    if graph(data):
+        flow = roles
+        try:
+            rounds = herdr_flow.parse(data, roles)["limits"]["findings"]
+        except herdr_flow.FlowError as error:
+            raise Invalid(f"{path}: {error}") from error
+    else:
+        rounds = data.get("review_rounds", 2)
     return {
         "name": path.stem,
         # The GUI edits one order: the work order, which is also pane order.
         "roles": list(flow) if sorted(flow) == sorted(roles) else list(roles),
-        "review_rounds": data.get("review_rounds", 2),
+        "review_rounds": rounds,
         "extra": {k: v for k, v in data.items() if k not in TEAM_KEYS},
     }
 
@@ -190,6 +204,10 @@ def check_team(team, agent_names):
     rounds = team.get("review_rounds")
     if not isinstance(rounds, int) or isinstance(rounds, bool) or not 0 <= rounds <= MAX_ROUNDS:
         raise Invalid(f"team {team['name']}: review rounds must be 0 to {MAX_ROUNDS}")
+    try:
+        herdr_flow.parse(team_document(team), roles)
+    except herdr_flow.FlowError as error:
+        raise Invalid(f"team {team['name']}: {error}") from error
 
 
 def check_agent(agent):
@@ -278,12 +296,16 @@ def dump(data):
     return yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=100)
 
 
-def team_text(team):
+def team_document(team):
     data = {"team": team["name"], **(team.get("extra") or {})}
     data["roles"] = list(team["roles"])
     data["flow"] = list(team["roles"])
     data["review_rounds"] = team["review_rounds"]
-    return "# Edited with Herdr's Teams settings. Roles work in this order.\n" + dump(data)
+    return data
+
+
+def team_text(team):
+    return "# Edited with Herdr's Teams settings. Roles work in this order.\n" + dump(team_document(team))
 
 
 def agent_text(agent):
@@ -335,6 +357,13 @@ def apply(change, state):
     if op == "save_team":
         team = change["team"]
         previous = change.get("previous")
+        original = next((t for t in state["teams"] if t["name"] == previous), None)
+        if original == team:
+            return writes, removes, state
+        if graph(team.get("extra") or {}) or any(
+            t["name"] in (previous, team["name"]) and graph(t["extra"]) for t in state["teams"]
+        ):
+            raise Invalid("Teams with stages or limits are read-only here. Edit the team YAML file.")
         state["teams"] = replace(state["teams"], previous, team)
         writes[TEAMS_DIR / f"{team['name']}.yaml"] = team_text(team)
         if previous and previous != team["name"]:
@@ -352,6 +381,8 @@ def apply(change, state):
             # A renamed agent keeps its places in every team.
             for team in state["teams"]:
                 if previous in team["roles"]:
+                    if graph(team["extra"]):
+                        raise Invalid(f"Cannot rename {previous}: edit the stages or limits in {team['name']} first")
                     team["roles"] = [agent["name"] if r == previous else r for r in team["roles"]]
                     writes[TEAMS_DIR / f"{team['name']}.yaml"] = team_text(team)
     elif op == "delete_agent":

@@ -22,6 +22,7 @@ Every move goes into the state log, the run's record. Checks' full output
 goes to checks/ in the team directory.
 """
 
+import fcntl
 import json
 import os
 import subprocess
@@ -47,21 +48,16 @@ DROPPED_ENV = ("HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_TEAM_ROLE", "HERDR_T
 
 def herdr(session, *args):
     command = ["herdr"] + (["--session", session] if session else []) + list(args)
-    result = subprocess.run(command, capture_output=True, text=True, timeout=30)
-    if result.returncode != 0:
-        return None
     try:
-        return json.loads(result.stdout).get("result") if result.stdout.strip() else {}
-    except ValueError:
-        return {}
-
-
-def status(session, pane):
-    result = herdr(session, "agent", "get", pane)
-    if not result:
-        return "gone"
-    agent = result.get("agent") or result.get("pane") or {}
-    return agent.get("agent_status", "unknown")
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        if result.returncode != 0:
+            return None
+        reply = json.loads(result.stdout)
+        if isinstance(reply, dict) and not reply.get("error"):
+            return reply.get("result")
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        pass
+    return None
 
 
 def sandboxed(worktree, command, timeout, report=""):
@@ -81,12 +77,55 @@ def sandboxed(worktree, command, timeout, report=""):
 class Run:
     def __init__(self, team_dir, session, sandboxed=sandboxed, herdr=herdr):
         self.team_dir = Path(team_dir)
-        self.session = session
         self.sandboxed = sandboxed
         self.herdr = herdr
         self.team = herdr_team.load(team_dir)
+        saved = self.team.get("session", session)
+        if session is not None and saved != session:
+            raise ValueError("the watcher must use the team's original session")
+        self.session = saved
         self.machine = herdr_flow.Machine(self.team["flow"], self.team["task"])
         (self.team_dir / "checks").mkdir(exist_ok=True)
+
+    def statuses(self):
+        """A failed request cannot prove a pane closed. Check the workspace inventory."""
+        states = {}
+        for role, pane in self.team["members"].items():
+            result = self.herdr(self.session, "agent", "get", pane)
+            agent = (result.get("agent") or result.get("pane")) if isinstance(result, dict) else None
+            states[role] = agent.get("agent_status", "unknown") if isinstance(agent, dict) else "unknown"
+        if "unknown" in states.values():
+            listing = self.herdr(self.session, "pane", "list", "--workspace", self.team["workspace_id"])
+            panes = listing.get("panes") if isinstance(listing, dict) else None
+            if isinstance(panes, list) and all(isinstance(p, dict) and p.get("pane_id") for p in panes):
+                present = {p["pane_id"] for p in panes}
+                for role, pane in self.team["members"].items():
+                    if states[role] == "unknown" and pane not in present:
+                        states[role] = "gone"
+        return states
+
+    def deliver(self):
+        """Claim a saved stage prompt before I/O. Only a known unsent prompt may be sent."""
+        with herdr_team.state(self.team_dir) as current:
+            delivery = current.get("delivery")
+            if not delivery or delivery["status"] == "confirmed" or current["done"] or current.get("stopped"):
+                return
+            send = delivery["status"] == "unsent"
+            delivery["status"] = "uncertain"
+        role, pane = delivery["role"], delivery["pane"]
+        if send and self.herdr(self.session, "agent", "prompt", pane, delivery["text"]) is not None:
+            with herdr_team.state(self.team_dir) as current:
+                if current.get("delivery") == delivery:
+                    current["delivery"]["status"] = "confirmed"
+                    current["delivery"].pop("text")
+            return
+        with herdr_team.state(self.team_dir) as current:
+            if current.get("delivery") == delivery:
+                current["delivery"]["attention"] = True
+        message = (f"Check {role} ({pane}) before sending anything. The saved prompt is in "
+                   f"{self.team_dir}/state.json under delivery.text.")
+        print(message, file=sys.stderr, flush=True)
+        herdr_team.notify(f"Team {self.team['branch']}: delivery uncertain", message)
 
     def prompt(self, role, text):
         if self.herdr(self.session, "agent", "prompt", self.team["members"][role], text) is None:
@@ -111,12 +150,19 @@ class Run:
                 entry["to_stage"] = herdr_flow.FINISH
             else:
                 current["stage"] = move["to"]
+                current["delivery"] = {
+                    "status": "unsent", "stage": move["to"], "role": move["role"],
+                    "pane": self.team["members"][move["role"]], "text": move["message"],
+                }
                 entry.update(to_stage=move["to"], role=move["role"])
+                if "uncommitted" in move:
+                    entry.update(uncommitted=move["role"], stage=move["to"])
             if event:
                 entry.update(kind=event["kind"], by=event["role"], text=event["text"][:200])
             current["log"].append(entry)
             waiting = current.get("waiting")
             if ends:
+                current.pop("delivery", None)
                 current["waiting"] = None
                 log = list(current["log"])
         if "stop" in move:
@@ -128,7 +174,7 @@ class Run:
         elif move["to"] == herdr_flow.FINISH:
             herdr_team.notify(f"Team finished: {branch}", (event or {}).get("text", "") or "done")
         else:
-            self.prompt(move["role"], move["message"])
+            self.deliver()
         if ends and waiting:
             self.unmark(waiting["role"])
 
@@ -159,10 +205,11 @@ class Run:
             self.apply({"stop": f"the sandbox could not run git status (exit {code}): {output.strip()[:300]}"}, event)
             return
         if output.strip():
-            self.drop(event, {"uncommitted": event["role"], "stage": event["stage"]})
-            self.prompt(event["role"], "[team] Your `team done` was not accepted: there are uncommitted changes "
-                                       f"(git status --porcelain):\n{output.strip()[:1500]}\nCommit them (or remove "
-                                       "what should not be there), then run `team done \"<summary>\"` again.")
+            message = ("[team] Your `team done` was not accepted: there are uncommitted changes "
+                       f"(git status --porcelain):\n{output.strip()[:1500]}\nCommit them (or remove "
+                       'what should not be there), then run `team done "<summary>"` again.')
+            self.apply({"to": event["stage"], "role": event["role"], "message": message,
+                        "uncommitted": event["role"]}, event)
             return
         decision = self.machine.done(view, event["text"])
         if "check" in decision:
@@ -181,8 +228,13 @@ class Run:
         self.apply(decision, event, counts)
 
     def start(self):
-        if herdr_team.read_state(self.team_dir)["stage"] is None:
+        state = herdr_team.read_state(self.team_dir)
+        if state["done"] or state.get("stopped"):
+            return
+        if state["stage"] is None:
             self.apply(self.machine.first())
+        else:
+            self.deliver()
 
     def run(self):
         self.start()
@@ -191,15 +243,29 @@ class Run:
         worked = reminded = told_user = told_blocked = False
         idle_since = blocked_since = None
         waited = None
+        unavailable = False
         while time.monotonic() - started < LIFETIME:
             current = herdr_team.read_state(self.team_dir)
             if current["done"] or current.get("stopped"):
                 return
-            statuses = {role: status(self.session, pane) for role, pane in self.team["members"].items()}
+            statuses = self.statuses()
             if all(value == "gone" for value in statuses.values()):
+                self.apply({"stop": "all team panes closed"})
                 return
+            if "unknown" in statuses.values():
+                if not unavailable:
+                    herdr_team.notify(f"Team {self.team['branch']}: status unavailable",
+                                      "Cannot verify the team panes. The watcher will retry.")
+                    unavailable = True
+                time.sleep(POLL)
+                continue
+            unavailable = False
             if current["events"]:
                 self.handle(current, current["events"][0])
+                continue
+            if current.get("delivery", {}).get("status") == "uncertain":
+                # Wait for the role's report. A reminder could repeat the original request.
+                time.sleep(POLL)
                 continue
 
             waiting = current.get("waiting")
@@ -245,6 +311,7 @@ class Run:
                                           "It went idle without reporting. Check its pane.")
                         told_user = True
             time.sleep(POLL)
+        self.apply({"stop": "watcher reached its 24-hour limit"})
 
     def reminder(self, stage):
         findings = ", or `team findings \"<numbered findings>\"`" if self.machine.allows_findings(stage) else ""
@@ -267,7 +334,12 @@ def main():
     if not args:
         sys.exit(__doc__.strip())
     session = args[2] if args[1:2] == ["--session"] and len(args) > 2 else None
-    Run(args[0], session).run()
+    with open(Path(args[0]) / "watch.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("a watcher already owns this team")
+        Run(args[0], session).run()
 
 
 if __name__ == "__main__":

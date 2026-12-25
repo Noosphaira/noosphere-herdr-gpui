@@ -8,7 +8,7 @@ license      = "Apache-2.0"
 rust-version = "1.96"
 # The app's version, shown as "GUI x.y.z" in the status bar and About. Bump it
 # as AGENTS.md "Versioning" says.
-version = "0.2.1"
+version = "0.2.2"
 # Workspace crates are not published to crates.io; they build this application.
 publish = false
 

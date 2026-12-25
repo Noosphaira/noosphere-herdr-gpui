@@ -21,7 +21,7 @@ Run rounds until the merge conditions hold. Rounds are numbered from 1.
 ### 1. Wait
 
 Wait 60 minutes after the pull request was opened or after the last push.
-- Claude Code: create a one-time scheduled task due in 60 minutes with the prompt `Run the pr-review-loop skill for pull request #<N>, round <r>`, then end the turn. The task fires only while the session is open.
+- Claude Code and Codex: create a one-time scheduled task due in 60 minutes with the prompt `Run the pr-review-loop skill for pull request #<N>, round <r>`, then end the turn. The task fires only while the session is open.
 - Other agents: use the agent's scheduled or delayed task. Without one, tell the user the time the round is due and stop.
 
 ### 2. Collect
