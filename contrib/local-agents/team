@@ -65,6 +65,8 @@ def main():
         print(f"\nTask:\n{info['task']}")
     elif command == "status":
         info = call("team.status")
+        if info.get("delivery") in ("unsent", "uncertain"):
+            print(f"Stage {info['stage']}: prompt delivery {info['delivery']}. Check the recipient's pane.")
         for role, status in info["statuses"].items():
             marker = "  <- you" if role == info["role"] else ""
             turn = "  (its turn)" if role == info["turn"] else ""

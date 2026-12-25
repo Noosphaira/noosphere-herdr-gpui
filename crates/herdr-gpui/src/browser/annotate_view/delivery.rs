@@ -64,9 +64,33 @@ impl HerdrWindow {
         // The queue is cleared at once, so a second Send cannot repeat it
         // while screenshots are still being saved.
         let pane_id = tab.origin.clone();
-        let here = super::super::view::scope(&self.endpoints[self.selected_endpoint]) == tab.scope;
+        let scope = tab.scope.clone();
+        if super::super::view::scope(&self.endpoints[self.selected_endpoint]) != scope {
+            self.show_flash(Flash::warning("Switch to the tab's host to send notes"), cx);
+            return;
+        }
+        let id = tab.id;
+        let notes = self.tab_notes(id).notes.clone();
         self.with_notes_prompt(tab, cx, move |this, text, cx| {
-            this.deliver_notes(pane_id, here, text, cx);
+            // Saving screenshots can outlive a host switch.
+            let here = super::super::view::scope(&this.endpoints[this.selected_endpoint]) == scope;
+            this.deliver_notes(
+                pane_id,
+                here,
+                text,
+                move |this, cx| {
+                    let Some(tab) = this.browser.annotations.tabs.get_mut(&id) else {
+                        return false;
+                    };
+                    if notes.len() + tab.notes.len() > super::MAX_NOTES {
+                        return false;
+                    }
+                    tab.notes.splice(..0, notes);
+                    this.refresh_markers(id, cx);
+                    true
+                },
+                cx,
+            );
         });
         self.clear_notes(tab.id, cx);
     }

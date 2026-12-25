@@ -9,6 +9,13 @@ herdr-launch --team app-team --repo ~/code/myapp --branch feature-login \
              --task "Add a login screen" [--base main] [--session NAME] [--json]
 ```
 
+If a role times out during readiness, inspect its pane and run the reported
+`herdr-launch --resume <team-dir>` on the same host. This rechecks the
+original session and panes without creating a branch, worktree or agent.
+The launcher waits for the watcher's first prompt acknowledgment. If that
+fails, inspect the pane and follow [Recover a watcher](#recover-a-watcher)
+instead of launching another team.
+
 Install the GUI with `./install-gui.sh`: it builds this checkout and installs
 `herdr-gpui` into `~/.local/bin` with a desktop entry and icon, so app
 launchers list it as **Herdr**. Rerun it after pulling changes.
@@ -79,7 +86,10 @@ echo '<change>' | herdr-teams apply # save_team, delete_team, save_agent,
 ```
 
 Unknown keys in team and agent files are kept; YAML comments are not.
-Renaming an agent updates every team that uses it; deleting one that a team
+The editor uses the launch parser before saving. Teams with explicit `stages`
+or `limits` are read-only here. Edit those YAML files directly. The editor
+rejects agent renames affecting these teams. For simple teams, renaming an
+agent updates every team that uses it. Deleting one that a team
 uses is refused.
 
 ## Picking repositories from GitHub
@@ -142,6 +152,24 @@ ran `team blocked` (the `team_waiting` pane token; cleared when the agent
 works again after the user answered), and tints and frames in the accent
 color the tab's working agent, or the one that last changed state, when the
 tab shows several agents.
+
+### Recover a watcher
+
+The watcher saves each stage, prompt and recipient together in the private
+team directory. After an interruption on the same host, run
+`~/.local/share/herdr-launch/herdr-team-watch <team-dir>` in a terminal.
+It reuses the saved session and refuses to start a second watcher for that team.
+
+| `delivery.status` in `state.json` | Action |
+|---|---|
+| `unsent` | The watcher sends the saved prompt once on restart. |
+| `uncertain` | Inspect the named pane first. If it never received the text, give the agent `delivery.text` manually. The watcher waits for the role's report and never resends automatically. |
+| `confirmed` | The command acknowledged the prompt. The watcher waits for the role's report. |
+
+`team status` shows pending delivery without exposing prompt text. A daemon
+outage triggers a warning and another check. Confirmed pane closure or the
+24-hour watcher limit ends the run with a reason. The team directory is
+runtime state and does not survive a reboot.
 
 ## Runs and traces
 

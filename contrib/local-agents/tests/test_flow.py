@@ -121,6 +121,53 @@ class RunTest(unittest.TestCase):
         self.assertIn("Task:\nBuild it.", text)
         self.assertEqual(herdr_team.read_state(self.team_dir)["stage"], "plan")
 
+    def test_interruption_before_sending_resumes_once(self):
+        with mock.patch.object(self.run, "deliver", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.run.start()
+        intent = herdr_team.read_state(self.team_dir)["delivery"]
+        self.assertEqual((intent["status"], intent["pane"]), ("unsent", self.members["planner"]))
+        restarted = watch.Run(self.team_dir, None, herdr=self.herdr)
+        restarted.start()
+        restarted.start()
+        self.assertEqual(self.herdr.prompts, [(intent["pane"], intent["text"])])
+        self.assertEqual(herdr_team.read_state(self.team_dir)["delivery"]["status"], "confirmed")
+
+    def test_interruption_after_a_possible_send_requires_inspection(self):
+        self.run.start()
+        def interrupted(*args):
+            self.herdr(*args)
+            raise InterruptedError
+        self.run.herdr = interrupted
+        with self.assertRaises(InterruptedError):
+            self.report("done", "planner", "ready")
+        restarted = watch.Run(self.team_dir, None, herdr=self.herdr)
+        restarted.start()
+        state = herdr_team.read_state(self.team_dir)
+        self.assertEqual((state["stage"], state["events"]), ("red", []))
+        self.assertEqual(state["delivery"]["status"], "uncertain")
+        self.assertIn("ready", state["delivery"]["text"])
+        self.assertEqual(len(self.herdr.prompts), 2)
+        self.assertIn("test-author", str(self.notes))
+
+    def test_no_reply_is_not_delivery_or_evidence_of_closure(self):
+        self.run.herdr = lambda *_: None
+        self.run.start()
+        self.assertEqual(herdr_team.read_state(self.team_dir)["delivery"]["status"], "uncertain")
+        self.assertTrue(self.notes)
+        self.assertEqual(set(self.run.statuses().values()), {"unknown"})
+        self.run.herdr = lambda *args: {"panes": []} if args[1] == "pane" else None
+        self.assertEqual(set(self.run.statuses().values()), {"gone"})
+        self.run.run()
+        self.assertIn("closed", herdr_team.read_state(self.team_dir)["stopped"])
+
+    def test_invalid_cli_replies_and_timeouts_are_unknown(self):
+        with mock.patch.object(watch.subprocess, "run") as call:
+            call.return_value = mock.Mock(returncode=0, stdout="bad json")
+            self.assertIsNone(watch.herdr(None, "agent", "get", "w1:p1"))
+            call.side_effect = watch.subprocess.TimeoutExpired("herdr", 30)
+            self.assertIsNone(watch.herdr(None, "agent", "get", "w1:p1"))
+
     def test_a_whole_run(self):
         self.run.start()
         self.assertEqual(self.report("done", "planner", "brief ready")["stage"], "red")

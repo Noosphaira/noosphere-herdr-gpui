@@ -77,6 +77,7 @@ class Filter:
             "roles": list(self.team["members"]),
             "stage": current.get("stage"),
             "turn": self.current_role(current),
+            "delivery": current.get("delivery", {}).get("status"),
             "your_stages": {name: flow["stages"][name] for name in mine},
             "done": current["done"],
             "stopped": current.get("stopped"),
@@ -86,8 +87,8 @@ class Filter:
         statuses = {}
         for role, pane in self.team["members"].items():
             result, error = self.herdr("agent.get", {"target": pane})
-            if error:
-                statuses[role] = "gone"
+            if error or not isinstance(result, dict):
+                statuses[role] = "unknown"
             else:
                 agent = result.get("agent") or result.get("pane") or {}
                 statuses[role] = agent.get("agent_status", "unknown")

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+mod staged;
+
 use super::{
     drafts::{AccessScope, Drafts, FieldError, Mode, valid_name},
     model::{self, Access, Change, Grants, Paths},

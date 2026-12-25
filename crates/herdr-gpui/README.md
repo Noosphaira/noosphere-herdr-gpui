@@ -1126,7 +1126,9 @@ right-clicked or focused workspace's repository is picked for you, and a
 linked checkout's branch becomes the base. Then pick a team, name the branch,
 describe the task, and press Enter (Tab moves between the fields). The dialog
 follows the new workspace when it is ready, or shows the failing step and its
-output and stays open.
+output and stays open. If readiness times out, run the displayed
+`herdr-launch --resume <team-dir>` on the original host to recheck the same
+panes and worktree.
 
 The work is done by `herdr-launch` on the workspace's host, so it must be
 installed there; see [`contrib/local-agents`](../../contrib/local-agents/README.md)
@@ -1146,7 +1148,8 @@ only sees this computer.
 
 - **Teams**: name, roles in work order (which is also pane order; reorder with
   the arrows, add from your agents), and how many review rounds later roles
-  may send work back.
+  may send work back. Teams with explicit stages or limits are read-only here.
+  Edit their YAML on the selected host.
 - **Agents**: name, description, model (from OpenCode's configured models),
   thinking on or off, temperature, step limit, and the prompt.
 - **Repositories folder** (on the Folder access tab): where the Launch team
@@ -1502,6 +1505,9 @@ them to the agent that opened it, so it can change the page.
   running agent, since Enter there would run it in a shell, nor into an agent
   that is asking you a question; those notes wait for `browser feedback`, as
   do notes for a pane this window does not show.
+  A host switch or failed submit restores the draft to its original tab if
+  there is room. Otherwise the notes wait for `browser feedback`. Check the
+  original pane before resending, since it may already contain the paste.
 - Tabs you open yourself have no agent to send to; **Copy** is offered
   instead.
 

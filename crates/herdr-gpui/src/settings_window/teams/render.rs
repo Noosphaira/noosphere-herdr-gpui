@@ -258,6 +258,13 @@ impl SettingsWindow {
     fn render_team_editor(&self, cx: &mut Context<Self>) -> Option<Div> {
         let selected = self.teams.team.clone()?;
         let drafts = &self.teams.drafts;
+        if drafts.team_is_read_only() {
+            return Some(
+                self.control_card("Team (read-only)")
+                    .child(self.control_note(format!("Pane order: {}", drafts.team_roles.join(", "))))
+                    .child(self.control_note("This team defines stages or limits. Edit its YAML file on the selected host to change the workflow.")),
+            );
+        }
         let agents: Vec<String> = self
             .teams
             .state
